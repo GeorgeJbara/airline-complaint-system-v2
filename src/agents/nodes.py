@@ -18,14 +18,19 @@ llm = ChatOpenAI(model=OPENAI_MODEL, temperature=MODEL_TEMPERATURE)
 
 def extract_info(state: ComplaintState) -> ComplaintState:
     """Extract passenger information from messages"""
-    # Get the latest human message
-    last_message = state['messages'][-1].content if state['messages'] else ""
+    # Get the latest human message with safety check
+    messages = state.get('messages', [])
+    last_message = messages[-1].content if messages else ""
     
-    structured_llm = llm.with_structured_output(PassengerInfo)
-    extracted = structured_llm.invoke([
-        SystemMessage(content=EXTRACTION_PROMPT),
-        HumanMessage(content=f"Extract info from: {last_message}")
-    ])
+    try:
+        structured_llm = llm.with_structured_output(PassengerInfo)
+        extracted = structured_llm.invoke([
+            SystemMessage(content=EXTRACTION_PROMPT),
+            HumanMessage(content=f"Extract info from: {last_message}")
+        ])
+    except Exception as e:
+        logger.warning(f"Extraction failed: {e}. Using empty PassengerInfo")
+        extracted = PassengerInfo()  # Empty object with all fields as None
     
     return {
         "passenger_info": extracted,
@@ -54,23 +59,14 @@ def check_completeness(state: ComplaintState) -> ComplaintState:
     # Check if complete
     is_complete = len(missing) == 0
     
-    # Generate follow-up message if needed
-    if not is_complete:
-        if len(missing) == 1:
-            message = f"To process your complaint, I'll need {missing[0]}. Could you please provide this?"
-        elif len(missing) == 2:
-            message = f"To process your complaint, I'll need {missing[0]} and {missing[1]}. Could you please provide these details?"
-        else:
-            items_list = ", ".join(missing[:-1]) + f", and {missing[-1]}"
-            message = f"To process your complaint, I'll need the following:\\n\\n• {items_list}\\n\\nCould you please provide these details?"
-    else:
-        message = None
+    # Don't generate message here - let request_missing_info handle it
+    # This avoids duplicate messages in the conversation
     
     return {
         "info_complete": is_complete,
         "missing_fields": missing,
-        "awaiting_input": not is_complete,
-        "messages": [AIMessage(content=message)] if message else []
+        "awaiting_input": not is_complete
+        # Removed message generation to avoid duplicates
     }
 
 def analyze_complaint(state: ComplaintState) -> ComplaintState:
@@ -122,17 +118,31 @@ def create_ticket(state: ComplaintState, db_manager: DatabaseManager) -> Complai
     
     if db_success:
         logger.info(f"Ticket {ticket_id} created and saved to database")
+        return update
     else:
-        logger.warning(f"Ticket {ticket_id} created but database save failed")
-    
-    return update
+        logger.error(f"Failed to save ticket {ticket_id} to database")
+        # Don't return ticket_id if save failed - this prevents false success
+        return {
+            "status": TicketStatus.OPEN,
+            "database_error": True,
+            "error_message": "We encountered a system error creating your ticket. Please try again or contact support directly."
+        }
 
 def generate_response(state: ComplaintState) -> ComplaintState:
     """Generate customer response"""
     p_info = state.get('passenger_info')
     greeting = f"Dear {p_info.name}," if p_info and p_info.name else "Dear Valued Customer,"
     
-    response = f"""{greeting}
+    # Check if there was a database error
+    if state.get('database_error'):
+        response = f"""{greeting}
+
+{state.get('error_message', 'We encountered an error processing your complaint. Please try again.')}
+
+Best regards,
+Customer Service Team"""
+    else:
+        response = f"""{greeting}
 
 Thank you for contacting us. Your complaint has been registered.
 
@@ -157,9 +167,13 @@ def request_missing_info(state: ComplaintState) -> ComplaintState:
     
     if not missing:
         question = "Please provide your contact information and flight details."
+    elif len(missing) == 1:
+        question = f"To process your complaint, I'll need {missing[0]}. Could you please provide this?"
+    elif len(missing) == 2:
+        question = f"To process your complaint, I'll need {missing[0]} and {missing[1]}. Could you please provide these details?"
     else:
-        fields_text = ", ".join(missing)
-        question = f"To process your complaint, we need the following information: {fields_text}. Could you please provide these details?"
+        items_list = "\\n• ".join(missing)
+        question = f"To process your complaint, I'll need the following:\\n\\n• {items_list}\\n\\nCould you please provide these details?"
     
     return {
         "messages": [AIMessage(content=question)],
@@ -171,7 +185,8 @@ def check_ticket_status(state: ComplaintState) -> ComplaintState:
     has_ticket = state.get('ticket_id') is not None
     
     # If we have a ticket and received new input, it's additional info
-    is_additional = has_ticket and len(state.get('messages', [])) > 0
+    messages = state.get('messages', [])
+    is_additional = has_ticket and len(messages) > 0
     
     return {
         "ticket_exists": has_ticket,
@@ -179,26 +194,34 @@ def check_ticket_status(state: ComplaintState) -> ComplaintState:
     }
 
 def update_ticket(state: ComplaintState, db_manager: DatabaseManager) -> ComplaintState:
-    """Update existing ticket with additional information"""
+    """Update existing ticket with additional information or acknowledge simple responses"""
     ticket_id = state.get('ticket_id')
     
     if not ticket_id:
         logger.warning("No ticket ID found for update")
         return {}
     
-    # Save updated info to database
-    db_success = db_manager.save_ticket(state)
+    # Check if this is meaningful info or just acknowledgment (with safety check)
+    messages = state.get('messages', [])
+    last_message = messages[-1].content if messages else ""
+    trivial_responses = ['ok', 'okay', 'thanks', 'thank you', 'got it', 'yes', 'no', 'understood', 'alright', 'cool', 'sure']
     
-    if db_success:
-        logger.info(f"Ticket {ticket_id} updated successfully")
-    else:
-        logger.warning(f"Failed to update ticket {ticket_id} in database")
+    is_trivial = last_message.lower().strip() in trivial_responses or len(last_message.strip()) < 5
     
-    # Generate update confirmation
+    # Generate appropriate response
     p_info = state.get('passenger_info')
     greeting = f"Dear {p_info.name}," if p_info and p_info.name else "Dear Valued Customer,"
     
-    response = f"""{greeting}
+    if not is_trivial:
+        # Save meaningful update to database
+        db_success = db_manager.save_ticket(state)
+        
+        if db_success:
+            logger.info(f"Ticket {ticket_id} updated with additional information")
+        else:
+            logger.warning(f"Failed to update ticket {ticket_id} in database")
+        
+        response = f"""{greeting}
 
 Thank you for providing additional information. Your ticket has been updated.
 
@@ -209,10 +232,21 @@ Your additional details have been added to your complaint record.
 
 Best regards,
 Customer Service Team"""
+    else:
+        # Just acknowledge trivial responses without database update
+        logger.info(f"Trivial response for ticket {ticket_id}, acknowledging only")
+        response = f"""{greeting}
+
+Thank you. Your ticket {ticket_id} is being processed.
+
+If you have any additional information about your complaint, please let us know.
+
+Best regards,
+Customer Service Team"""
     
     return {
         "messages": [AIMessage(content=response)],
-        "awaiting_input": False
+        "awaiting_input": True  # Keep conversation open for more updates
     }
 
 def route_completeness(state: ComplaintState) -> Literal["analyze", "request_info"]:
@@ -226,24 +260,12 @@ def route_after_extraction(state: ComplaintState) -> Literal["check_ticket", "ch
         return "check_ticket"
     return "check_complete"
 
-def route_ticket_flow(state: ComplaintState) -> Literal["update_ticket", "check_complete", "acknowledge"]:
+def route_ticket_flow(state: ComplaintState) -> Literal["update_ticket", "check_complete"]:
     """Route based on whether ticket exists and if this is additional info"""
-    if state.get('ticket_exists') and state.get('is_additional_info'):
+    if state.get('ticket_exists'):
+        # If ticket exists, always update it with any new info
         return "update_ticket"
-    elif state.get('ticket_exists') and not state.get('is_additional_info'):
-        return "acknowledge"  # Just acknowledge if no new info
     else:
         return "check_complete"  # Normal flow for new complaints
 
-def acknowledge_input(state: ComplaintState) -> ComplaintState:
-    """Acknowledge user input when ticket already exists but no new info provided"""
-    ticket_id = state.get('ticket_id')
-    
-    response = f"""Your ticket {ticket_id} is already being processed. 
-If you have additional information to add, please provide it now.
-Otherwise, we will continue processing your existing complaint."""
-    
-    return {
-        "messages": [AIMessage(content=response)],
-        "awaiting_input": True
-    }
+# acknowledge_input removed - was dead code that never executed

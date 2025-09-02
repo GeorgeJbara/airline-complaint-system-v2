@@ -1,18 +1,14 @@
 #!/usr/bin/env python3
 """
 Airline Complaint Processing System
-Main entry point for the application
+Main CLI interface for testing the complaint processing system
 """
 
 import logging
 from langchain_core.messages import HumanMessage
 from src.agents import build_complaint_graph
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
+logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 def process_complaint(graph, complaint_text: str, thread_id: str = "default", is_continuation: bool = False):

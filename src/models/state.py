@@ -6,15 +6,20 @@ from .schemas import PassengerInfo
 from .enums import Category, Sentiment, Priority, TicketStatus
 
 def merge_passenger_info(existing: Optional[PassengerInfo], new: Optional[PassengerInfo]) -> Optional[PassengerInfo]:
-    """Merge passenger info, preferring new non-null values"""
+    """Merge passenger info, preferring new non-null values to allow corrections"""
     if not existing:
         return new
     if not new:
         return existing
     
+    # Start with existing data
     merged_dict = existing.model_dump()
+    
+    # Update with new non-null values
+    # This allows corrections while preserving data not mentioned
     for key, value in new.model_dump().items():
         if value is not None:
+            # New value provided - use it (allows corrections)
             merged_dict[key] = value
     
     return PassengerInfo(**merged_dict)

@@ -4,7 +4,7 @@ from .nodes import (
     assign_team, create_ticket, generate_response,
     request_missing_info, route_completeness,
     check_ticket_status, update_ticket, route_after_extraction,
-    route_ticket_flow, acknowledge_input
+    route_ticket_flow
 )
 
 __all__ = [
@@ -13,5 +13,5 @@ __all__ = [
     'assign_team', 'create_ticket', 'generate_response',
     'request_missing_info', 'route_completeness',
     'check_ticket_status', 'update_ticket', 'route_after_extraction',
-    'route_ticket_flow', 'acknowledge_input'
+    'route_ticket_flow'
 ]
